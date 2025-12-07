@@ -1,23 +1,17 @@
-const express = require("express");
+// routes/settingsRoutes.js
+const express = require('express');
 const router = express.Router();
-const authMiddleware = require("../middlewares/auth"); // Adjust path if necessary
-const {
-  getFarmer,
-  updateFarmer,
-  updatePassword,
-  deleteFarmer,
-} = require("../controllers/settingsController"); // Adjusted path to settingsController
+const settingsController = require('../controllers/settingsController');
+const authMiddleware = require('../middlewares/auth');
 
-// GET /api/farmers/:farmerId - Fetch farmer profile
-router.get("/farmers/:farmerId", authMiddleware, getFarmer);
+router.get('/farmers/:id', authMiddleware, settingsController.getFarmerProfile);
+router.put('/farmers/:id', authMiddleware, settingsController.updateFarmerProfile);
+router.put('/farmers/:id/password', authMiddleware, settingsController.changePassword);
 
-// PUT /api/farmers/:farmerId - Update farmer profile
-router.put("/farmers/:farmerId", authMiddleware, updateFarmer);
+router.get('/farmers/:id/bank', authMiddleware, settingsController.getBankDetails);
+router.post('/farmers/:id/bank', authMiddleware, settingsController.addBankDetail);
+router.put('/farmers/:id/bank/:bankId', authMiddleware, settingsController.updateBankDetail);
 
-// PUT /api/farmers/:farmerId/password - Update password
-router.put("/farmers/:farmerId/password", authMiddleware, updatePassword);
-
-// DELETE /api/farmers/:farmerId - Delete farmer account
-router.delete("/farmers/:farmerId", authMiddleware, deleteFarmer);
+router.delete('/farmers/:id', authMiddleware, settingsController.deleteFarmer);
 
 module.exports = router;

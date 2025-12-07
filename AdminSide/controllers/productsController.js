@@ -58,7 +58,7 @@ exports.getAllProducts = async (req, res) => {
 
     const [rows] = await pool.query(`
       SELECT p.productId, f.farmerName, p.productName, p.category, p.description, p.price, p.quantity, 
-             fl.farmLocation, p.status, p.createdAt, p.image
+             fl.farmLocation, p.status, p.createdAt, p.image, p.unit
       FROM Products p
       LEFT JOIN farmerlocations fl ON p.locationId = fl.farmerLocationId
       LEFT JOIN farmers f ON p.farmerId = f.farmersId
@@ -72,6 +72,7 @@ exports.getAllProducts = async (req, res) => {
       description: product.description,
       price: product.price,
       quantity: product.quantity,
+      unit: product.unit,
       locationId: product.farmLocation, // Use farmLocation as region
       status: product.status,
       createdAt: product.createdAt,

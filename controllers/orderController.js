@@ -94,6 +94,7 @@ exports.getFarmerOrders = async (req, res) => {
         od.quantity,
         p.productName,
         p.price,
+        p.unit,                    -- ← ADDED
         d.deliveryDate as deliveryDateRaw
       FROM orders o
       LEFT JOIN orderdetails od ON o.orderId = od.orderId
@@ -106,7 +107,6 @@ exports.getFarmerOrders = async (req, res) => {
     );
 
     const groupedOrders = orders.reduce((acc, row) => {
-      // Find the existing order in the accumulator or create a new one
       const order = acc.find((o) => o.orderId === row.orderId);
 
       if (!order) {
@@ -124,7 +124,6 @@ exports.getFarmerOrders = async (req, res) => {
         });
       }
 
-      // Add the product details and calculate the total
       const currentOrder = acc.find((o) => o.orderId === row.orderId);
       if (row.productId && currentOrder) {
         const productTotal = row.quantity * row.price || 0;
@@ -133,12 +132,12 @@ exports.getFarmerOrders = async (req, res) => {
           productName: row.productName,
           quantity: row.quantity,
           price: row.price,
+          unit: row.unit || "",           // ← ADDED
           total: productTotal,
         });
         currentOrder.total += productTotal;
       }
 
-      // Add delivery date if it exists
       if (row.deliveryDateRaw && currentOrder) {
         currentOrder.deliveryDate = new Date(row.deliveryDateRaw)
           .toISOString()
@@ -261,52 +260,118 @@ exports.updateOrderStatus = async (req, res) => {
  * @route   PUT /api/orders/:orderId/cancel
  * @access  Private (Farmer)
  */
+// controllers/orderController.js 
+
+
 exports.cancelOrder = async (req, res) => {
-  const conn = await pool.getConnection();
+  const { orderId } = req.params;
+  const { reason } = req.body;
+  const farmerId = req.user.id;
+
+  if (!reason?.trim()) {
+    return res.status(400).json({ message: "Cancellation reason is required" });
+  }
+
+  let connection;
   try {
-    await conn.beginTransaction();
+    connection = await pool.getConnection();
+    await connection.beginTransaction();
 
-    const token = req.headers.authorization?.split(" ")[1];
-    if (!token) {
-      await conn.rollback();
-      return res.status(401).json({ message: "No token, authorization denied" });
-    }
-
-    const decoded = jwt.verify(token, process.env.JWT_SECRET);
-    const farmerId = decoded.id;
-    const orderId = req.params.orderId;
-
-    // Update the orders table
-    const [ordersResult] = await conn.execute(
-      "UPDATE orders SET status = 'cancelled' WHERE orderId = ? AND farmerId = ? AND status IN ('pending', 'processing')",
+    // === 1. Validate order & get status ===
+    const [orderRows] = await connection.execute(
+      `SELECT status FROM orders WHERE orderId = ? AND farmerId = ?`,
       [orderId, farmerId]
     );
 
-    if (ordersResult.affectedRows === 0) {
-      await conn.rollback();
-      return res.status(400).json({ message: "Order not found, unauthorized, or not eligible for cancellation." });
+    if (orderRows.length === 0) {
+      await connection.rollback();
+      return res.status(404).json({ message: "Order not found or unauthorized" });
     }
 
-    // Update the delivery table
-    const [deliveryResult] = await conn.execute(
-      "UPDATE delivery SET status = 'cancelled' WHERE orderId = ?",
+    const status = orderRows[0].status.toLowerCase();
+    if (!['pending', 'processing'].includes(status)) {
+      await connection.rollback();
+      return res.status(400).json({ message: "Cannot cancel. Order is already shipped or delivered." });
+    }
+
+    // === 2. Get order items + calculate base amount ===
+    const [details] = await connection.execute(
+      `SELECT od.productId, od.quantity, p.price
+       FROM orderdetails od
+       JOIN products p ON od.productId = p.productId
+       WHERE od.orderId = ?`,
       [orderId]
     );
 
-    await conn.commit();
-    res.status(200).json({ message: "Order and corresponding delivery cancelled successfully!" });
-  } catch (err) {
-    await conn.rollback();
-    console.error("Cancel order error:", err);
-    if (err.name === "JsonWebTokenError") {
-      return res.status(401).json({ message: "Invalid token" });
+    if (details.length === 0) {
+      await connection.rollback();
+      return res.status(400).json({ message: "No items found in order" });
     }
-    res.status(500).json({ message: "Failed to cancel order.", error: err.message });
+
+    let baseAmount = 0;
+    const quantityUpdates = [];
+
+    details.forEach(item => {
+      const itemTotal = item.quantity * item.price;
+      baseAmount += itemTotal;
+      quantityUpdates.push({
+        productId: item.productId,
+        quantity: item.quantity
+      });
+    });
+
+    // === 3. Calculate refund: FARMER = FULL REFUND (base + tax + delivery) ===
+    const tax = baseAmount * 0.15;
+    const deliveryFee = baseAmount * 0.10;
+    const refundAmount = baseAmount + tax + deliveryFee; // Always full
+
+    // === 4. Return quantities to products ===
+    for (const { productId, quantity } of quantityUpdates) {
+      await connection.execute(
+        `UPDATE products SET quantity = quantity + ? WHERE productId = ?`,
+        [quantity, productId]
+      );
+    }
+
+    // === 5. Update order status ===
+    await connection.execute(
+      `UPDATE orders SET status = 'cancelled', updatedAt = NOW() WHERE orderId = ?`,
+      [orderId]
+    );
+
+    // Update delivery status
+    await connection.execute(
+      `UPDATE delivery SET status = 'rejected' WHERE orderId = ?`,
+      [orderId]
+    );
+
+    // === 6. Insert refund transaction ===
+    const transactionId = `TXN-${Date.now()}-${Math.random().toString(36).substr(2, 5)}`;
+    await connection.execute(
+      `INSERT INTO transactions 
+       (transactionId, type, orderId, method, status, amount, reason, createdAt)
+       VALUES (?, 'refund', ?, 'chapa', 'pending', ?, ?, NOW())`,
+      [transactionId, orderId, refundAmount, reason]
+    );
+
+    await connection.commit();
+
+    res.json({
+      message: "Order cancelled. Full refund initiated.",
+      orderId,
+      transactionId,
+      refundAmount: refundAmount.toFixed(2),
+      restoredItems: quantityUpdates.map(u => `${u.quantity} of ${u.productId}`),
+      status: "cancelled"
+    });
+  } catch (err) {
+    if (connection) await connection.rollback();
+    console.error("Farmer cancel order error:", err);
+    res.status(500).json({ message: "Failed to cancel order" });
   } finally {
-    conn.release();
+    if (connection) connection.release();
   }
 };
-
 /**
  * @desc    Delete an order
  * @route   DELETE /api/orders/:orderId

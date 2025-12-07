@@ -2,6 +2,7 @@ const pool = require('../config/db');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const nodemailer = require('nodemailer');
+const axios = require('axios');
 
 // In-memory storage for reset codes (for demo; use Redis in production)
 const resetCodes = new Map();
@@ -39,47 +40,200 @@ const sendResetCode = async (to, code) => {
   }
 };
 
+// ──────────────────────  REGISTER  ──────────────────────
+// ──────────────────────  REGISTER  ──────────────────────
 exports.register = async (req, res) => {
-  const { name, phone, email, location, password, role } = req.body;
+  const {
+    name, phone, email, location, password, role,
+    farmName, farmLocation,
+    chapaBankId, accountNumber, accountName
+  } = req.body;
 
+  // === 1. VALIDATION ===
+  if (!name || !phone || !password || !role) {
+    return res.status(400).json({
+      message: "Name, phone, password, and role are required.",
+      missing: { name: !name, phone: !phone, password: !password, role: !role }
+    });
+  }
+
+  if (!['Buyer', 'Farmer'].includes(role)) {
+    return res.status(400).json({ message: "Role must be 'Buyer' or 'Farmer'." });
+  }
+
+  if (role === 'Farmer' && (!farmName || !farmLocation)) {
+    return res.status(400).json({ message: "Farm name and location are required for farmers." });
+  }
+
+  if (role === 'Farmer' && chapaBankId && accountNumber && accountName) {
+    if (!/^\d+$/.test(chapaBankId) || !/^\d{10,16}$/.test(accountNumber)) {
+      return res.status(400).json({ message: "Invalid Chapa bank ID or account number format." });
+    }
+  }
+
+  let connection;
   try {
-    const hashedPassword = await bcrypt.hash(password, 10);
+    connection = await pool.getConnection();
+    await connection.beginTransaction();
 
-    let table, idField, insertData;
+    const hashedPassword = await bcrypt.hash(password, 10);
+    let userId, table, idField;
+
+    // === 2. BUYER REGISTRATION ===
     if (role === 'Buyer') {
-      const [existingBuyer] = await pool.execute('SELECT * FROM Buyers WHERE email = ? OR phoneNumber = ?', [email, phone]);
-      if (existingBuyer.length > 0) {
-        return res.status(400).json({ message: 'A buyer with this email or phone number already exists. Please use different credentials or log in.' });
+      const [existingPhone] = await connection.execute(
+        'SELECT buyerId FROM Buyers WHERE phoneNumber = ?', [phone]
+      );
+      if (existingPhone.length > 0) {
+        return res.status(400).json({
+          message: "Phone number already in use by a buyer.",
+          field: "phone"
+        });
       }
 
-      const buyerId = `BYR${Date.now()}`;
-      insertData = { buyerId, buyerName: name, email, phoneNumber: phone, address: location, password: hashedPassword, createdAt: new Date(), accountStatus: 'active' };
+      if (email?.trim()) {
+        const [existingEmail] = await connection.execute(
+          'SELECT buyerId FROM Buyers WHERE email = ?', [email.trim()]
+        );
+        if (existingEmail.length > 0) {
+          return res.status(400).json({
+            message: "Email already in use by a buyer.",
+            field: "email"
+          });
+        }
+      }
+
+      userId = `BYR${Date.now()}`;
+      const buyerData = {
+        buyerId: userId,
+        buyerName: name.trim(),
+        email: email?.trim() || null,
+        phoneNumber: phone,
+        address: location || null,
+        password: hashedPassword,
+        createdAt: new Date(),
+        accountStatus: 'active'
+      };
+
+      await connection.execute(
+        `INSERT INTO Buyers (${Object.keys(buyerData).join(', ')}) VALUES (${Object.keys(buyerData).map(() => '?').join(', ')})`,
+        Object.values(buyerData)
+      );
+
       table = 'Buyers';
       idField = 'buyerId';
-    } else if (role === 'Farmer') {
-      const [existingFarmer] = await pool.execute('SELECT * FROM Farmers WHERE phoneNumber = ?', [phone]);
-      if (existingFarmer.length > 0) {
-        return res.status(400).json({ message: 'A farmer with this phone number already exists. Please use a different phone number or log in.' });
-      }
-
-      const farmerId = `FRM${Date.now()}`;
-      insertData = { farmersId: farmerId, farmerName: name, phoneNumber: phone, location: location || '', password: hashedPassword, createdAt: new Date(), accountStatus: 'active' };
-      table = 'Farmers';
-      idField = 'farmersId';
-    } else {
-      return res.status(400).json({ message: 'Invalid role' });
     }
 
-    const [result] = await pool.execute(
-      `INSERT INTO ${table} (${Object.keys(insertData).join(', ')}) VALUES (${Object.keys(insertData).map(() => '?').join(', ')})`,
-      Object.values(insertData)
+    // === 3. FARMER REGISTRATION ===
+    else if (role === 'Farmer') {
+      const [existingFarmer] = await connection.execute(
+        'SELECT farmersId FROM Farmers WHERE phoneNumber = ?', [phone]
+      );
+      if (existingFarmer.length > 0) {
+        return res.status(400).json({
+          message: "Phone number already in use by a farmer.",
+          field: "phone"
+        });
+      }
+
+      userId = `FRM${Date.now()}`;
+
+      // Insert Farmer
+      const farmerData = {
+        farmersId: userId,
+        farmerName: name.trim(),
+        phoneNumber: phone,
+        location: location || '',
+        password: hashedPassword,
+        createdAt: new Date(),
+        accountStatus: 'active'
+      };
+
+      await connection.execute(
+        `INSERT INTO Farmers (${Object.keys(farmerData).join(', ')}) VALUES (${Object.keys(farmerData).map(() => '?').join(', ')})`,
+        Object.values(farmerData)
+      );
+
+      // Insert Farm Location
+      const farmerLocationId = `FLOC${Date.now()}`;
+      const locData = {
+        farmerLocationId,
+        farmerId: userId,
+        farmName: farmName.trim(),
+        farmLocation: farmLocation.trim(),
+      };
+
+      await connection.execute(
+        `INSERT INTO farmerlocations (farmerLocationId, farmerId, farmName, farmLocation) VALUES (?, ?, ?, ?)`,
+        Object.values(locData)
+      );
+
+      // Insert Chapa Bank Details (REQUIRED IF PROVIDED)
+      if (chapaBankId && accountNumber && accountName) {
+        const bankData = {
+          farmer_id: userId,
+          chapa_bank_id: parseInt(chapaBankId),
+          account_number: accountNumber.trim(),
+          account_name: accountName.trim(),
+          is_verified: true,
+          is_default: true,
+          created_at: new Date(),
+          updated_at: new Date()
+        };
+
+        try {
+          await connection.execute(
+            `INSERT INTO farmer_bank_details 
+             (farmer_id, chapa_bank_id, account_number, account_name, is_verified, is_default, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+            Object.values(bankData)
+          );
+        } catch (bankErr) {
+          await connection.rollback();
+          console.error('Bank insert failed:', bankErr);
+          return res.status(500).json({
+            message: "Failed to save bank details. Registration rolled back.",
+            error: bankErr.message,
+            field: "chapaBank"
+          });
+        }
+      }
+    }
+
+    // === 4. COMMIT & JWT ===
+    await connection.commit();
+
+    const token = jwt.sign(
+      { id: userId, role },
+      process.env.JWT_SECRET,
+      { expiresIn: '24h' }
     );
 
-    const token = jwt.sign({ id: insertData[idField], role }, process.env.JWT_SECRET, { expiresIn: '1h' });
-    res.status(201).json({ message: 'Registration successful', token, user: { id: insertData[idField], role } });
+    return res.status(201).json({
+      message: "Registration successful!",
+      token,
+      user: { id: userId, role }
+    });
+
   } catch (err) {
-    console.error(err);
-    res.status(500).json({ message: 'Server error', error: err.message });
+    if (connection) await connection.rollback();
+    console.error('Registration failed:', err);
+
+    // === CLASSIFY ERROR ===
+    const isDbError = err.code?.startsWith('ER_');
+    const isValidation = err.message?.includes('required') || err.message?.includes('format');
+
+    return res.status(isValidation ? 400 : 500).json({
+      message: isValidation
+        ? err.message
+        : isDbError
+        ? "Database error. Please try again later."
+        : "Server error during registration.",
+      error: process.env.NODE_ENV === 'development' ? err.message : undefined,
+      code: err.code || null
+    });
+  } finally {
+    if (connection) connection.release();
   }
 };
 
@@ -117,7 +271,7 @@ exports.login = async (req, res) => {
 
     const idField = role === 'Buyer' ? 'buyerId' : 'farmersId';
     const nameField = role === 'Buyer' ? 'buyerName' : 'farmerName';
-    const token = jwt.sign({ id: user[idField], role }, process.env.JWT_SECRET, { expiresIn: '1h' });
+    const token = jwt.sign({ id: user[idField], role }, process.env.JWT_SECRET, { expiresIn: '24h' });
     res.json({ message: 'Login successful', token, user: { id: user[idField], role, name: user[nameField] } });
   } catch (err) {
     console.error(err);
@@ -145,7 +299,7 @@ exports.forgotPassword = async (req, res) => {
       user = users[0];
       contactField = user?.phoneNumber;
     }
-    if (!user) return res.status(400).json({ message: "User not found" });
+    if (!user) return res.status(400).json({ message: 'User not found' });
 
     // Generate 6-digit code
     const resetCode = Math.floor(100000 + Math.random() * 900000).toString();
@@ -158,10 +312,10 @@ exports.forgotPassword = async (req, res) => {
     // Send code via email
     await sendResetCode(contactField, resetCode);
 
-    res.json({ message: "6-digit code sent to your email/phone. Expires in 30 minutes." });
+    res.json({ message: '6-digit code sent to your email/phone. Expires in 30 minutes.' });
   } catch (err) {
     console.error(err);
-    res.status(500).json({ message: "Server error" });
+    res.status(500).json({ message: 'Server error' });
   }
 };
 
@@ -172,13 +326,13 @@ exports.verifyResetCode = async (req, res) => {
     const stored = resetCodes.get(key);
 
     if (!stored || stored.code !== code || Date.now() > stored.expires) {
-      return res.status(400).json({ message: "Invalid or expired code" });
+      return res.status(400).json({ message: 'Invalid or expired code' });
     }
 
-    res.json({ message: "Code verified successfully" });
+    res.json({ message: 'Code verified successfully' });
   } catch (err) {
     console.error(err);
-    res.status(500).json({ message: "Server error" });
+    res.status(500).json({ message: 'Server error' });
   }
 };
 
@@ -189,38 +343,53 @@ exports.resetPassword = async (req, res) => {
     const stored = resetCodes.get(key);
 
     if (!stored || stored.code !== code || Date.now() > stored.expires) {
-      return res.status(400).json({ message: "Invalid or expired code" });
+      return res.status(400).json({ message: 'Invalid or expired code' });
     }
 
     let user;
-    if (role === "Buyer") {
+    if (role === 'Buyer') {
       const [users] = await pool.execute(
-        "SELECT * FROM Buyers WHERE email = ? OR phoneNumber = ?",
+        'SELECT * FROM Buyers WHERE email = ? OR phoneNumber = ?',
         [identifier, identifier]
       );
       user = users[0];
-    } else if (role === "Farmer") {
+    } else if (role === 'Farmer') {
       const [users] = await pool.execute(
-        "SELECT * FROM Farmers WHERE phoneNumber = ?",
+        'SELECT * FROM Farmers WHERE phoneNumber = ?',
         [identifier]
       );
       user = users[0];
     }
-    if (!user) return res.status(400).json({ message: "User not found" });
+    if (!user) return res.status(400).json({ message: 'User not found' });
 
-    const idField = role === "Buyer" ? "buyerId" : "farmersId";
+    const idField = role === 'Buyer' ? 'buyerId' : 'farmersId';
     const hashedPassword = await bcrypt.hash(newPassword, 10);
     await pool.execute(
-      `UPDATE ${role === "Buyer" ? "Buyers" : "Farmers"} SET password = ? WHERE ${idField} = ?`,
+      `UPDATE ${role === 'Buyer' ? 'Buyers' : 'Farmers'} SET password = ? WHERE ${idField} = ?`,
       [hashedPassword, user[idField]]
     );
 
     // Clean up the code after successful reset
     resetCodes.delete(key);
 
-    res.json({ message: "Password reset successfully" });
+    res.json({ message: 'Password reset successfully' });
   } catch (err) {
     console.error(err);
-    res.status(500).json({ message: "Server error" });
+    res.status(500).json({ message: 'Server error' });
+  }
+};
+
+exports.getChapaBanks = async (req, res) => {
+  try {
+    const response = await axios.get('https://api.chapa.co/v1/banks', {
+      headers: {
+        Authorization: `Bearer ${process.env.CHAPA_SECRET_KEY}`
+      }
+    });
+
+    res.json(response.data);
+  } catch (error) {
+    console.error('Chapa banks error:', error.response?.data || error.message);
+    res.status(500).json({ message: 'Failed to fetch banks from Chapa' });
   }
 };

@@ -13,11 +13,13 @@ const {
 const storage = multer.memoryStorage();
 const upload = multer({ storage }); 
 
+const authMiddleware = require("../middlewares/auth");
+
 // Routes
 router.post("/orders", upload.none(), addOrder);
 router.get("/orders", getFarmerOrders);
 router.get("/orders/total", getTotalOrders);
-router.patch("/orders/:orderId/cancel", cancelOrder); // Note: Changed from PATCH to align with intent (though originally PATCH)
+router.put("/orders/:orderId/cancel",authMiddleware, cancelOrder);
 router.delete("/orders/:orderId", deleteOrder);
 router.patch("/orders/:orderId/status", updateOrderStatus);
 

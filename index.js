@@ -22,6 +22,13 @@ const tipsRoutesAdmin = require("./AdminSide/routes/tipRoutes");
 const analyticsRoutesAdmin = require("./AdminSide/routes/analyticsRoutes");
 const paymentRoutes = require("./AdminSide/routes/paymentRoutes");
 const reportRoutesAdmin = require("./AdminSide/routes/reportRoutes");
+const notificationRoutesAdmin = require("./AdminSide/routes/notificationRoutes");
+const buyerRoutes = require("./BuyerSide/routes/buyerRoutes");
+const productsRoutesBuyer = require("./BuyerSide/routes/productsRoutes");
+const chapaRoutesBuyer = require("./BuyerSide/routes/chapaRoutes");
+const bankAccountRoutes = require('./AdminSide/routes/bankAccountRoutes');
+const buyerOrderRoutes = require("./BuyerSide/routes/orderRoutes");
+const buyerProfileRoutes = require("./BuyerSide/routes/profileRoutes");
 
 const app = express();
 
@@ -50,6 +57,13 @@ app.use("/api/admin/tips", tipsRoutesAdmin); // Admin tips management routes
 app.use("/api/admin/analytics", analyticsRoutesAdmin); // Admin analytics routes
 app.use("/api/admin/payments", paymentRoutes); // Admin payment routes
 app.use("/api/admin/reports", reportRoutesAdmin); // Admin report routes
+app.use("/api/admin/notifications", notificationRoutesAdmin); // Admin notification routes
+app.use("/api/buyer", buyerRoutes); // Buyer dashboard routes
+app.use("/api/buyer", productsRoutesBuyer); // Buyer products routes
+app.use("/api/chapa", chapaRoutesBuyer); // Buyer Chapa payment routes
+app.use('/api/admin/bank-accounts', bankAccountRoutes);
+app.use("/api/buyer", buyerOrderRoutes); // Buyer order routes
+app.use("/api/buyer", buyerProfileRoutes); // Buyer profile routes
 
 const PORT = process.env.PORT || 5000;
 app.listen(PORT, async () => {

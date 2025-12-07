@@ -130,26 +130,26 @@ exports.login = async (req, res) => {
 };
 
 exports.forgotPassword = async (req, res) => {
-  const { identifier } = req.body;
+  const { email } = req.body;
   try {
+    if (!email) return res.status(400).json({ message: 'Email is required' });
+
     const [users] = await pool.execute(
-      'SELECT * FROM Admin WHERE email = ? OR phoneNumber = ?',
-      [identifier, identifier]
+      'SELECT * FROM Admin WHERE email = ?',
+      [email]
     );
     
-    if (users.length === 0) return res.status(400).json({ message: 'User not found' });
+    if (users.length === 0) return res.status(400).json({ message: 'Admin not found' });
     
     const admin = users[0];
-    const contactField = admin.email || admin.phoneNumber; // Use email or phone for reset code delivery
-    
     const resetCode = Math.floor(100000 + Math.random() * 900000).toString();
     const resetCodeExpires = Date.now() + 30 * 60 * 1000; // 30 minutes expiry
     
-    const key = `Admin:${identifier}`;
+    const key = `Admin:${admin.adminId}`;
     resetCodes.set(key, { code: resetCode, expires: resetCodeExpires });
 
-    await sendResetCode(contactField, resetCode);
-    res.json({ message: `6-digit code sent to your ${contactField.includes('@') ? 'email' : 'phone'}. Expires in 30 minutes.` });
+    await sendResetCode(admin.email, resetCode);
+    res.json({ message: '6-digit code sent to your email. Expires in 30 minutes.' });
   } catch (err) {
     console.error(err);
     res.status(500).json({ message: 'Server error', error: err.message });
@@ -157,9 +157,12 @@ exports.forgotPassword = async (req, res) => {
 };
 
 exports.verifyResetCode = async (req, res) => {
-  const { identifier, code } = req.body;
+  const { email, code } = req.body;
   try {
-    const key = `Admin:${identifier}`;
+    const [users] = await pool.execute('SELECT adminId FROM Admin WHERE email = ?', [email]);
+    if (users.length === 0) return res.status(400).json({ message: 'Admin not found' });
+
+    const key = `Admin:${users[0].adminId}`;
     const stored = resetCodes.get(key);
 
     if (!stored || stored.code !== code || Date.now() > stored.expires) {
@@ -174,30 +177,25 @@ exports.verifyResetCode = async (req, res) => {
 };
 
 exports.resetPassword = async (req, res) => {
-  const { identifier, code, newPassword } = req.body;
+  const { email, code, newPassword } = req.body;
   try {
-    const key = `Admin:${identifier}`;
+    const [users] = await pool.execute('SELECT adminId FROM Admin WHERE email = ?', [email]);
+    if (users.length === 0) return res.status(400).json({ message: 'Admin not found' });
+
+    const key = `Admin:${users[0].adminId}`;
     const stored = resetCodes.get(key);
 
     if (!stored || stored.code !== code || Date.now() > stored.expires) {
       return res.status(400).json({ message: 'Invalid or expired code' });
     }
 
-    const [users] = await pool.execute(
-      'SELECT * FROM Admin WHERE email = ? OR phoneNumber = ?',
-      [identifier, identifier]
-    );
-    
-    if (users.length === 0) return res.status(400).json({ message: 'User not found' });
-
-    const admin = users[0];
     const hashedPassword = await bcrypt.hash(newPassword, 10);
     
     await pool.execute(
       'UPDATE Admin SET password = ? WHERE adminId = ?',
-      [hashedPassword, admin.adminId]
+      [hashedPassword, users[0].adminId]
     );
-
+ 
     resetCodes.delete(key);
     res.json({ message: 'Password reset successfully' });
   } catch (err) {
@@ -205,8 +203,6 @@ exports.resetPassword = async (req, res) => {
     res.status(500).json({ message: 'Server error', error: err.message });
   }
 };
-
-// Existing imports and code...
 
 exports.getProfile = async (req, res) => {
   try {
